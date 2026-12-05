@@ -17,14 +17,18 @@ pub enum Action {
     Last,
     ToggleMark,
     Copy,
+    /// Copy with a `! ` prefix, for Claude Code's shell mode.
+    CopyForPrompt,
     Paste,
     StartSearch,
     EndSearch,
+    SwitchTab,
     Close,
 }
 
 pub mod code {
     pub const ESC: u32 = 9;
+    pub const TAB: u32 = 23;
     pub const Q: u32 = 24;
     pub const P: u32 = 33;
     pub const RETURN: u32 = 36;
@@ -55,7 +59,9 @@ pub fn action(mode: Mode, keycode: u32, shift: bool) -> Option<Action> {
         PAGE_DOWN => Some(PageDown),
         PAGE_UP => Some(PageUp),
         SPACE => Some(ToggleMark),
+        RETURN | KP_ENTER if shift => Some(CopyForPrompt),
         RETURN | KP_ENTER => Some(Copy),
+        TAB => Some(SwitchTab),
         _ => None,
     };
     if common.is_some() {
@@ -103,6 +109,10 @@ mod tests {
             assert_eq!(action(mode, SPACE, false), Some(ToggleMark));
             assert_eq!(action(mode, RETURN, false), Some(Copy));
             assert_eq!(action(mode, KP_ENTER, false), Some(Copy));
+            assert_eq!(action(mode, RETURN, true), Some(CopyForPrompt));
+            assert_eq!(action(mode, KP_ENTER, true), Some(CopyForPrompt));
+            assert_eq!(action(mode, TAB, false), Some(SwitchTab));
+            assert_eq!(action(mode, TAB, true), Some(SwitchTab));
             assert_eq!(action(mode, DOWN, false), Some(Down));
             assert_eq!(action(mode, UP, false), Some(Up));
         }

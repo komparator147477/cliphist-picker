@@ -13,6 +13,27 @@ window.picker {
   font-size: 15px;
 }
 
+.tabs {
+  margin: 8px 10px 0 10px;
+}
+
+.tab {
+  padding: 3px 12px;
+  border-radius: 8px;
+  color: #6c7a99;
+  font-size: 13px;
+}
+
+.tab:hover {
+  color: #dce8ff;
+}
+
+.tab.active {
+  color: #121624;
+  background-color: #33ccff;
+  font-weight: bold;
+}
+
 entry.search {
   margin: 10px 10px 0 10px;
   background-color: #1a1f30;
@@ -30,8 +51,9 @@ listview {
   background: transparent;
 }
 
+/* The overlay scrollbar sits at the right edge: keep rows clear of it. */
 listview {
-  padding: 8px;
+  padding: 8px 16px 8px 8px;
 }
 
 listview > row {
@@ -86,6 +108,15 @@ listview > row:selected .num {
 .preview {
   background-color: #161b2b;
   border-top-right-radius: 10px;
+}
+
+.text.copied {
+  color: #6c7a99;
+}
+
+.preview-note {
+  color: #9fb2d9;
+  padding: 12px 12px 0 12px;
 }
 
 .preview-text {
