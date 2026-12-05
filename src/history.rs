@@ -103,20 +103,28 @@ pub fn filter(entries: &[Entry], query: &str) -> Vec<usize> {
     if query.trim().is_empty() {
         return (0..entries.len()).collect();
     }
+    rank(entries.iter().map(Entry::label), query)
+}
+
+/// Indices of `labels` matching `query` (fuzzy, smart case): best matches
+/// first, ties in their original order. An empty query keeps them all.
+pub fn rank<S: AsRef<str>>(labels: impl IntoIterator<Item = S>, query: &str) -> Vec<usize> {
+    let labels = labels.into_iter();
+    if query.trim().is_empty() {
+        return (0..labels.count()).collect();
+    }
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
-    let mut hits: Vec<(usize, u32)> = entries
-        .iter()
+    let mut hits: Vec<(usize, u32)> = labels
         .enumerate()
-        .filter_map(|(i, e)| {
-            let label = e.label();
+        .filter_map(|(i, label)| {
             pattern
-                .score(Utf32Str::new(&label, &mut buf), &mut matcher)
+                .score(Utf32Str::new(label.as_ref(), &mut buf), &mut matcher)
                 .map(|s| (i, s))
         })
         .collect();
-    hits.sort_by_key(|&(_, score)| std::cmp::Reverse(score)); // stable: ties stay in history order
+    hits.sort_by_key(|&(_, score)| std::cmp::Reverse(score)); // stable: ties stay in order
     hits.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -158,6 +166,13 @@ pub fn copy(line: &str) -> Result<()> {
         Command::new("sh").args(["-c", "cliphist decode | wl-copy"]),
         &format!("{line}\n"),
     )?;
+    reap(child);
+    Ok(())
+}
+
+/// Put plain text on the clipboard; the cliphist watcher stores it as newest.
+pub fn copy_text(text: &str) -> Result<()> {
+    let child = feed(&mut Command::new("wl-copy"), text).context("running wl-copy")?;
     reap(child);
     Ok(())
 }
@@ -251,6 +266,14 @@ mod tests {
         assert_eq!(filter(&same, "telegram"), vec![0, 2]);
         assert_eq!(filter(&entries, "png"), vec![1]);
         assert_eq!(filter(&entries, "zzzz"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rank_works_on_plain_labels() {
+        let labels = ["sudo pacman -Syu", "ls", "sudo reboot"];
+        assert_eq!(rank(labels, ""), vec![0, 1, 2]);
+        assert_eq!(rank(labels, "reboot"), vec![2]);
+        assert_eq!(rank(labels, "sudo"), vec![0, 2]);
     }
 
     #[test]

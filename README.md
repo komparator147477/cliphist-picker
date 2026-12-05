@@ -25,6 +25,8 @@ any keyboard layout.
 | `g` / `G`, Home / End | first / last | |
 | Space | mark / unmark, move down | same |
 | Enter (or double click) | copy the entry under the cursor | same |
+| Shift+Enter | Agent tab: copy as `! <command>` for Claude Code's prompt | same |
+| Tab | switch between the History and Agent tabs | same |
 | `p` | paste marked entries in the order they were marked (or the current one) | |
 | `/` | search (fuzzy, best matches first) | |
 | Esc, `q` | close | Esc: back to normal mode, the filter stays |
@@ -39,6 +41,30 @@ Pasting hides the picker, then pipes the selected `cliphist list` lines to
 `~/.local/bin/hypr-clipboard-paste` (from [my dotfiles](https://github.com/komparator147477/dotfiles/blob/main/bin/.local/bin/hypr-clipboard-paste)). It joins consecutive
 text entries with newlines into one paste and pastes images one by one, without
 reordering the history.
+
+## Agent tab
+
+The Agent tab holds commands that a coding agent (e.g. Claude Code) hands over
+for you to run yourself: ones that need sudo or a password, an interactive
+login, or that the agent isn't allowed to run.
+
+```sh
+cliphist-picker push --note "Why and what it does" <<'EOF'
+sudo pacman -Syu
+EOF
+```
+
+`push` reads the command from stdin (`--cwd DIR` overrides the recorded
+working directory, which defaults to the current one) and shows a
+notification. `cliphist-picker agent` opens the picker on this tab. The
+preview shows the note, the whole command, its directory and age. Enter copies
+the command, Shift+Enter copies it as `! <command>` to paste into Claude
+Code's prompt, so its output lands in the session. Copied commands are
+dimmed. Marking and `p` work only in History.
+
+Commands are kept in `$XDG_STATE_HOME/cliphist-picker/agent.jsonl` (default
+`~/.local/state`) for 7 days, at most 100. They reach the normal history only
+when you copy them.
 
 ## Install
 

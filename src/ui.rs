@@ -1,6 +1,7 @@
 //! The picker window: a layer-shell overlay that stays alive and is shown and
 //! hidden on request.
 
+use crate::agent::{self, AgentEntry};
 use crate::diff;
 use crate::history::{self, Entry, Kind};
 use crate::keys::{self, Action, Mode};
@@ -37,6 +38,27 @@ enum Preview {
     Image(gdk::Texture),
     Text(String),
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    History,
+    /// Commands handed over by an agent (`cliphist-picker push`).
+    Agent,
+}
+
+/// A list model item, resolved: an index into `entries` or `agent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    History(usize),
+    Agent(usize),
+}
+
+/// Model id of an agent entry. cliphist ids are all digits, so the prefix
+/// keeps both kinds apart in the shared list model.
+fn agent_model_id(entry: &AgentEntry) -> String {
+    format!("a{}", entry.id)
 }
 
 #[derive(Clone)]
@@ -115,7 +137,12 @@ impl Row {
 
 #[derive(Default)]
 struct State {
+    tab: Tab,
     entries: Vec<Entry>,
+    /// Agent commands, newest first.
+    agent: Vec<AgentEntry>,
+    /// Agent model id -> index in `agent`.
+    agent_index: HashMap<String, usize>,
     /// Entry id -> index in `entries` (= position in history, 0 = newest).
     index: HashMap<String, usize>,
     /// Entry ids currently in the list model (after filtering), mirroring it.
@@ -131,6 +158,16 @@ struct State {
     preview_for: Option<String>,
 }
 
+impl State {
+    fn lookup(&self, model_id: &str) -> Option<Item> {
+        if model_id.starts_with('a') {
+            self.agent_index.get(model_id).copied().map(Item::Agent)
+        } else {
+            self.index.get(model_id).copied().map(Item::History)
+        }
+    }
+}
+
 pub struct Picker {
     window: gtk::ApplicationWindow,
     model: gtk::StringList,
@@ -141,7 +178,11 @@ pub struct Picker {
     preview_image: gtk::Picture,
     preview_text: gtk::Label,
     preview_meta: gtk::Label,
+    preview_note: gtk::Label,
     body_stack: gtk::Stack,
+    empty: gtk::Label,
+    tab_history: gtk::Label,
+    tab_agent: gtk::Label,
     state: RefCell<State>,
 }
 
@@ -217,6 +258,13 @@ impl Picker {
         preview_stack.add_named(&preview_image, Some("image"));
         preview_stack.add_named(&text_scroller, Some("text"));
         preview_stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some("none"));
+        let preview_note = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .visible(false)
+            .css_classes(["preview-note"])
+            .build();
         let preview_meta = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(pango::EllipsizeMode::End)
@@ -227,23 +275,9 @@ impl Picker {
             .width_request(PREVIEW_WIDTH)
             .css_classes(["preview"])
             .build();
+        preview.append(&preview_note);
         preview.append(&preview_stack);
         preview.append(&preview_meta);
-
-        // A Paned with a fixed position keeps the preview at PREVIEW_WIDTH no
-        // matter how large the previewed image's natural size is.
-        let body = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(&body_stack)
-            .end_child(&preview)
-            .position(WIDTH - 2 * FRAME_BORDER - SEPARATOR - PREVIEW_WIDTH)
-            .resize_start_child(true)
-            .resize_end_child(false)
-            .shrink_start_child(false)
-            .shrink_end_child(true)
-            .wide_handle(false)
-            .vexpand(true)
-            .build();
 
         let search = gtk::Entry::builder()
             .placeholder_text("Search…")
@@ -251,12 +285,53 @@ impl Picker {
             .css_classes(["search"])
             .build();
 
+        let tab_history = gtk::Label::builder()
+            .label("History")
+            .css_classes(["tab", "active"])
+            .build();
+        let tab_agent = gtk::Label::builder()
+            .label("Agent")
+            .css_classes(["tab"])
+            .build();
+        let tabs = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .css_classes(["tabs"])
+            .build();
+        tabs.append(&tab_history);
+        tabs.append(&tab_agent);
+
+        // Tabs and search sit above the list only, so the preview and the
+        // separator run the full height of the frame.
+        let left = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build();
+        left.append(&tabs);
+        left.append(&search);
+        left.append(&body_stack);
+
+        // A Paned with a fixed position keeps the preview at PREVIEW_WIDTH no
+        // matter how large the previewed image's natural size is. Dragging the
+        // separator may widen the preview but not shrink it below that: a
+        // shrunk preview keeps its width and is cut off under the frame.
+        let body = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&left)
+            .end_child(&preview)
+            .position(WIDTH - 2 * FRAME_BORDER - SEPARATOR - PREVIEW_WIDTH)
+            .resize_start_child(true)
+            .resize_end_child(false)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .wide_handle(false)
+            .vexpand(true)
+            .build();
+
         let frame = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["frame"])
             .overflow(gtk::Overflow::Hidden)
             .build();
-        frame.append(&search);
         frame.append(&body);
         window.set_child(Some(&frame));
 
@@ -270,7 +345,11 @@ impl Picker {
             preview_image,
             preview_text,
             preview_meta,
+            preview_note,
             body_stack,
+            empty,
+            tab_history,
+            tab_agent,
             state: RefCell::new(State::default()),
         });
         picker.connect(&factory);
@@ -324,6 +403,20 @@ impl Picker {
             }
         });
 
+        for (label, tab) in [
+            (&self.tab_history, Tab::History),
+            (&self.tab_agent, Tab::Agent),
+        ] {
+            let click = gtk::GestureClick::new();
+            let weak = Rc::downgrade(self);
+            click.connect_released(move |_, _, _, _| {
+                if let Some(p) = weak.upgrade() {
+                    p.switch_tab(tab);
+                }
+            });
+            label.add_controller(click);
+        }
+
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
@@ -366,12 +459,13 @@ impl Picker {
         if self.window.is_visible() {
             self.hide();
         } else {
-            self.show();
+            self.show(Tab::History);
         }
     }
 
-    pub fn show(self: &Rc<Self>) {
+    pub fn show(self: &Rc<Self>, tab: Tab) {
         if self.window.is_visible() {
+            self.switch_tab(tab);
             return;
         }
         let t0 = std::time::Instant::now();
@@ -379,8 +473,19 @@ impl Picker {
             eprintln!("cliphist-picker: {e:#}");
             Vec::new()
         });
+        let agent = agent::load().unwrap_or_else(|e| {
+            eprintln!("cliphist-picker: {e:#}");
+            Vec::new()
+        });
         {
             let mut st = self.state.borrow_mut();
+            st.tab = tab;
+            st.agent_index = agent
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (agent_model_id(e), i))
+                .collect();
+            st.agent = agent;
             st.index = entries
                 .iter()
                 .enumerate()
@@ -392,6 +497,7 @@ impl Picker {
             st.preview_for = None;
         }
         self.search.set_visible(false);
+        self.update_tabs();
         if self.search.text().is_empty() {
             self.refilter("");
         } else {
@@ -416,7 +522,7 @@ impl Picker {
     pub fn warm_up(self: &Rc<Self>) {
         self.window.set_opacity(0.0);
         self.window.set_keyboard_mode(KeyboardMode::None);
-        self.show();
+        self.show(Tab::History);
         let weak = Rc::downgrade(self);
         self.window.add_tick_callback(move |_, _| {
             if let Some(p) = weak.upgrade() {
@@ -435,18 +541,61 @@ impl Picker {
         self.window.set_visible(false);
     }
 
+    fn switch_tab(self: &Rc<Self>, tab: Tab) {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.tab == tab {
+                return;
+            }
+            st.tab = tab;
+            st.marks.clear();
+        }
+        self.update_tabs();
+        self.refilter(&self.search.text());
+        self.refresh_rows();
+    }
+
+    /// Highlight the active tab and set the empty-list text for it.
+    fn update_tabs(&self) {
+        let st = self.state.borrow();
+        for (label, tab) in [
+            (&self.tab_history, Tab::History),
+            (&self.tab_agent, Tab::Agent),
+        ] {
+            if st.tab == tab {
+                label.add_css_class("active");
+            } else {
+                label.remove_css_class("active");
+            }
+        }
+        self.empty.set_text(match st.tab {
+            Tab::History => "History is empty",
+            Tab::Agent => "No commands from the agent",
+        });
+    }
+
     fn refilter(self: &Rc<Self>, query: &str) {
         let (pos, removed, added, n, empty) = {
             let mut st = self.state.borrow_mut();
-            let ids: Vec<String> = history::filter(&st.entries, query)
-                .into_iter()
-                .map(|i| st.entries[i].id.clone())
-                .collect();
+            let ids: Vec<String> = match st.tab {
+                Tab::History => history::filter(&st.entries, query)
+                    .into_iter()
+                    .map(|i| st.entries[i].id.clone())
+                    .collect(),
+                Tab::Agent => history::rank(st.agent.iter().map(AgentEntry::search_text), query)
+                    .into_iter()
+                    .map(|i| agent_model_id(&st.agent[i]))
+                    .collect(),
+            };
+            let empty = match st.tab {
+                Tab::History => st.entries.is_empty(),
+                Tab::Agent => st.agent.is_empty(),
+            };
             let (pos, removed, range) = diff::splice(&st.model_ids, &ids);
             let added = ids[range].to_vec();
             let n = ids.len();
             st.model_ids = ids;
-            (pos, removed, added, n, st.entries.is_empty())
+            (pos, removed, added, n, empty)
         };
         if removed > 0 || !added.is_empty() {
             let refs: Vec<&str> = added.iter().map(String::as_str).collect();
@@ -465,13 +614,10 @@ impl Picker {
         self.list.scroll_to(pos, gtk::ListScrollFlags::NONE, None);
     }
 
-    fn current(&self) -> Option<usize> {
+    fn current(&self) -> Option<Item> {
         let pos = self.selection.selected();
         let st = self.state.borrow();
-        st.model_ids
-            .get(pos as usize)
-            .and_then(|id| st.index.get(id))
-            .copied()
+        st.model_ids.get(pos as usize).and_then(|id| st.lookup(id))
     }
 
     fn move_by(&self, delta: i64) {
@@ -492,26 +638,39 @@ impl Picker {
             Action::First => self.move_by(i64::MIN / 2),
             Action::Last => self.move_by(i64::MAX / 2),
             Action::ToggleMark => {
-                let Some(idx) = self.current() else { return };
+                let Some(Item::History(idx)) = self.current() else {
+                    return;
+                };
                 self.state.borrow_mut().marks.toggle(idx);
                 self.refresh_rows();
                 self.move_by(1);
             }
-            Action::Copy => {
-                let Some(idx) = self.current() else { return };
-                let line = self.state.borrow().entries[idx].line.clone();
-                self.hide();
-                if let Err(e) = history::copy(&line) {
-                    eprintln!("cliphist-picker: copy: {e:#}");
+            Action::Copy | Action::CopyForPrompt => match self.current() {
+                Some(Item::History(idx)) => {
+                    let line = self.state.borrow().entries[idx].line.clone();
+                    self.hide();
+                    if let Err(e) = history::copy(&line) {
+                        eprintln!("cliphist-picker: copy: {e:#}");
+                    }
                 }
-            }
+                Some(Item::Agent(idx)) => {
+                    self.copy_agent(idx, action == Action::CopyForPrompt);
+                }
+                None => {}
+            },
             Action::Paste => {
                 let lines: Vec<String> = {
                     let st = self.state.borrow();
+                    if st.tab != Tab::History {
+                        return;
+                    }
                     let order: Vec<usize> = if st.marks.len() > 0 {
                         st.marks.order().to_vec()
                     } else {
-                        self.current().into_iter().collect()
+                        match self.current() {
+                            Some(Item::History(idx)) => vec![idx],
+                            _ => Vec::new(),
+                        }
                     };
                     order.iter().map(|&i| st.entries[i].line.clone()).collect()
                 };
@@ -539,7 +698,37 @@ impl Picker {
                 self.search.set_visible(false);
                 self.list.grab_focus();
             }
+            Action::SwitchTab => {
+                let other = match self.state.borrow().tab {
+                    Tab::History => Tab::Agent,
+                    Tab::Agent => Tab::History,
+                };
+                self.switch_tab(other);
+            }
             Action::Close => self.hide(),
+        }
+    }
+
+    /// Copy an agent command (with a `! ` prefix for Claude Code's shell mode
+    /// if `for_prompt`) and remember that it was copied.
+    fn copy_agent(&self, idx: usize, for_prompt: bool) {
+        let (id, text) = {
+            let mut st = self.state.borrow_mut();
+            let entry = &mut st.agent[idx];
+            entry.copied = true;
+            let text = if for_prompt {
+                format!("! {}", entry.cmd)
+            } else {
+                entry.cmd.clone()
+            };
+            (entry.id, text)
+        };
+        self.hide();
+        if let Err(e) = history::copy_text(&text) {
+            eprintln!("cliphist-picker: copy: {e:#}");
+        }
+        if let Err(e) = agent::mark_copied(id) {
+            eprintln!("cliphist-picker: {e:#}");
         }
     }
 
@@ -549,9 +738,16 @@ impl Picker {
         {
             let st = self.state.borrow();
             for (id, row) in &st.bound {
-                if let Some(&idx) = st.index.get(id) {
-                    row.num.set_text(&(idx + 1).to_string());
-                    row.set_mark(st.marks.number(idx));
+                match st.lookup(id) {
+                    Some(Item::History(idx)) => {
+                        row.num.set_text(&(idx + 1).to_string());
+                        row.set_mark(st.marks.number(idx));
+                    }
+                    Some(Item::Agent(idx)) => {
+                        row.num.set_text(&(idx + 1).to_string());
+                        row.set_mark(None);
+                    }
+                    None => {}
                 }
             }
         }
@@ -560,20 +756,30 @@ impl Picker {
     fn bind_row(self: &Rc<Self>, id: String, row: Row) {
         let load = {
             let mut st = self.state.borrow_mut();
-            let Some(&idx) = st.index.get(&id) else {
-                return;
+            let idx = match st.lookup(&id) {
+                Some(Item::History(idx)) => idx,
+                Some(Item::Agent(idx)) => {
+                    let entry = &st.agent[idx];
+                    row.num.set_text(&(idx + 1).to_string());
+                    row.set_mark(None);
+                    row.text.set_text(&entry.label());
+                    row.text.remove_css_class("image");
+                    set_class(&row.text, "copied", entry.copied);
+                    row.thumb.set_visible(false);
+                    row.set_thumb(None);
+                    st.bound.insert(id, row);
+                    return;
+                }
+                None => return,
             };
             let entry = st.entries[idx].clone();
+            row.text.remove_css_class("copied");
             row.num.set_text(&(idx + 1).to_string());
             row.set_mark(st.marks.number(idx));
             row.text.set_text(&entry.label());
             let image = entry.is_image();
             row.thumb.set_visible(image);
-            if image {
-                row.text.add_css_class("image");
-            } else {
-                row.text.remove_css_class("image");
-            }
+            set_class(&row.text, "image", image);
             let mut load = None;
             if image {
                 match st.thumbs.get(&entry.id) {
@@ -615,11 +821,18 @@ impl Picker {
     }
 
     fn update_preview(self: &Rc<Self>) {
-        let Some(idx) = self.current() else {
-            self.preview_stack.set_visible_child_name("none");
-            self.preview_meta.set_text("");
-            return;
+        let idx = match self.current() {
+            Some(Item::History(idx)) => idx,
+            Some(Item::Agent(idx)) => return self.show_agent_preview(idx),
+            None => {
+                self.state.borrow_mut().preview_for = None;
+                self.preview_note.set_visible(false);
+                self.preview_stack.set_visible_child_name("none");
+                self.preview_meta.set_text("");
+                return;
+            }
         };
+        self.preview_note.set_visible(false);
         let (entry, cached) = {
             let mut st = self.state.borrow_mut();
             let entry = st.entries[idx].clone();
@@ -662,6 +875,26 @@ impl Picker {
         });
     }
 
+    fn show_agent_preview(&self, idx: usize) {
+        let entry = {
+            let mut st = self.state.borrow_mut();
+            let entry = st.agent[idx].clone();
+            st.preview_for = Some(agent_model_id(&entry));
+            entry
+        };
+        self.preview_note.set_text(&entry.note);
+        self.preview_note.set_visible(!entry.note.is_empty());
+        self.preview_text.set_text(&entry.cmd);
+        self.preview_stack.set_visible_child_name("text");
+        let age = agent::age(agent::now_secs(), entry.ts);
+        let meta = if entry.cwd.is_empty() {
+            age
+        } else {
+            format!("{} · {age}", tilde(&entry.cwd))
+        };
+        self.preview_meta.set_text(&meta);
+    }
+
     fn show_preview(&self, entry: &Entry, preview: &Preview) {
         match preview {
             Preview::Image(tex) => {
@@ -702,8 +935,28 @@ fn item_row(item: &glib::Object) -> Option<(String, Row)> {
     Some((id, row))
 }
 
+fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    if on {
+        widget.add_css_class(class);
+    } else {
+        widget.remove_css_class(class);
+    }
+}
+
+/// `/home/me/x` -> `~/x`.
+fn tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(home.as_str()) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// Run the daemon: build the hidden window and react to commands from `rx`.
-pub fn run(rx: async_channel::Receiver<String>, show_now: bool) -> glib::ExitCode {
+/// `show_now` shows the picker on that tab right away instead of warming up.
+pub fn run(rx: async_channel::Receiver<String>, show_now: Option<Tab>) -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id("io.github.komparator147477.CliphistPicker")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -740,14 +993,15 @@ pub fn run(rx: async_channel::Receiver<String>, show_now: bool) -> glib::ExitCod
             while let Ok(cmd) = rx.recv().await {
                 match cmd.trim() {
                     "toggle" => p.toggle(),
-                    "show" => p.show(),
+                    "show" => p.show(Tab::History),
+                    "agent" => p.show(Tab::Agent),
                     "hide" => p.hide(),
                     other => eprintln!("cliphist-picker: unknown command {other:?}"),
                 }
             }
         });
-        if show_now {
-            picker.show();
+        if let Some(tab) = show_now {
+            picker.show(tab);
         } else {
             picker.warm_up();
         }
